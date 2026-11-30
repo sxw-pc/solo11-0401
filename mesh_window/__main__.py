@@ -23,6 +23,7 @@ def apply(book,event):
     if kind=='join':
         book.join(p['service'],p['pod_uid'],p['workload'],p['at_time']);return {'status':'recorded'}
     if kind=='wave':return book.propose(p['id'],p['service'],p['release_id'],p['generation'],p['targets'])
+    if kind=='cancel_wave':return book.cancel(p['id'])
     if kind=='audit':return book.audit(p['service'])
     raise ValueError('unsupported event kind: '+kind)
 

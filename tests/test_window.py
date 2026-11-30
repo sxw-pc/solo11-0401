@@ -97,5 +97,11 @@ class WindowTests(unittest.TestCase):
         event={'event_id':'same','kind':'promise','data':{'service':'orders','minimum_ready':1,'version':1}}
         run(path,{'events':[event]})
         with self.assertRaises(ValueError):run(path,{'events':[{**event,'data':{'service':'orders','minimum_ready':2,'version':1}}]})
+    def test_two_unfinished_waves_cannot_spend_same_capacity(self):
+        for uid in ('p1','p2','p3'):self.pod(uid)
+        self.assertEqual(self.window.propose('wave-1','orders','proxy',1,['p1'])['status'],'admitted')
+        self.assertEqual(self.window.propose('wave-2','orders','proxy',1,['p2'])['status'],'blocked')
+        self.assertEqual(self.window.cancel('wave-1')['status'],'cancelled')
+        self.assertEqual(self.window.propose('wave-3','orders','proxy',1,['p2'])['status'],'admitted')
 
 if __name__=='__main__':unittest.main()

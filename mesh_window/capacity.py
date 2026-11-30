@@ -72,20 +72,34 @@ class ServiceWindow:
                 raise MeshError('wave ID reused with different plan')
             return {'status':old['status'],'reason':old['reason']}
         current=self.current(service)
+        reserved=set()
+        for wave in self.db.execute('SELECT targets FROM rollout_waves WHERE service=? AND status="admitted"',(service,)):
+            reserved.update(json.loads(wave['targets']))
+        reserved_ready=reserved & set(current['ready'])
         release=self.db.execute('SELECT * FROM proxy_releases WHERE release_id=? AND generation=?',(release_id,generation)).fetchone()
         members={r['pod_uid'] for r in self.db.execute('SELECT pod_uid FROM service_members WHERE service=?',(service,))}
         if not release or release['status']!='compatible':status,reason='blocked','proxy release not compatible'
         elif not targets or len(targets)!=len(set(targets)) or not set(targets)<=members:
             status,reason='blocked','wave targets not owned by service'
-        elif current['ready_count']-len(set(targets)&set(current['ready']))<current['minimum_ready']:
+        elif current['ready_count']-len((set(targets)|reserved_ready)&set(current['ready']))<current['minimum_ready']:
             status,reason='blocked','rollout would break minimum service capacity'
         else:status,reason='admitted','capacity remains above service promise'
         with self.db:
             self.db.execute('INSERT INTO rollout_waves VALUES(?,?,?,?,?,?,?)',
                             (wave_id,service,release_id,generation,json.dumps(targets),status,reason))
             self.db.execute('INSERT INTO capacity_decisions(service,wave_id,ready_count,minimum_ready,status,evidence) VALUES(?,?,?,?,?,?)',
-                            (service,wave_id,current['ready_count'],current['minimum_ready'],status,json.dumps(current,sort_keys=True)))
-        return {'status':status,'reason':reason,**current}
+                            (service,wave_id,current['ready_count'],current['minimum_ready'],status,
+                             json.dumps({**current,'reserved_ready':sorted(reserved_ready)},sort_keys=True)))
+        return {'status':status,'reason':reason,'reserved_ready':sorted(reserved_ready),**current}
+
+    def cancel(self,wave_id:str):
+        wave=self.db.execute('SELECT * FROM rollout_waves WHERE id=?',(wave_id,)).fetchone()
+        if not wave:raise MeshError('unknown wave')
+        if wave['status']=='cancelled':return {'status':'cancelled','wave_id':wave_id}
+        if wave['status']!='admitted':raise MeshError('only admitted wave may be cancelled')
+        with self.db:
+            self.db.execute('UPDATE rollout_waves SET status="cancelled",reason="operator released reservation" WHERE id=?',(wave_id,))
+        return {'status':'cancelled','wave_id':wave_id}
 
     def audit(self,service:str):
         current=self.current(service)
