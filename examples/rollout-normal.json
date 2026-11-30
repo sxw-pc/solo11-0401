@@ -1,0 +1,1 @@
+{"events":[{"kind":"contract","data":{"namespace":"prod","version":1,"enabled":true,"required_protocols":["http","grpc"],"security_context":"restricted"}},{"kind":"release","data":{"release_id":"proxy","generation":1,"protocols":["http","grpc"],"namespace":"prod"}}]}

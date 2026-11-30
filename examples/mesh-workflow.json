@@ -1,0 +1,11 @@
+{
+  "contract": {"namespace": "prod", "version": 1, "enabled": true, "required_protocols": ["http", "grpc"], "security_context": "restricted"},
+  "template": {"workload": "orders", "version": 1, "manual_proxy": false, "auto_inject": true, "security_context": "restricted"},
+  "proxy": {"release_id": "mesh-proxy", "generation": 1, "protocols": ["http", "grpc"]},
+  "pod": {"uid": "pod-orders-1", "installed": true, "handshaken": true},
+  "readiness": [
+    {"app_ready": true, "proxy_ready": false, "draining": false, "at_time": 10},
+    {"app_ready": true, "proxy_ready": true, "draining": false, "at_time": 11},
+    {"app_ready": true, "proxy_ready": true, "draining": true, "at_time": 12}
+  ]
+}

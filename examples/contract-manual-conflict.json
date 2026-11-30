@@ -1,0 +1,1 @@
+{"events":[{"kind":"contract","data":{"namespace":"prod","version":1,"enabled":true,"required_protocols":["http","grpc"],"security_context":"restricted"}},{"kind":"template","data":{"workload":"orders","version":1,"namespace":"prod","manual_proxy":true,"auto_inject":true,"security_context":"restricted"}}]}

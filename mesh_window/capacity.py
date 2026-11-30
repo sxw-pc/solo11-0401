@@ -1,0 +1,92 @@
+"""Service-level capacity promises during proxy rollout windows."""
+import json
+import sqlite3
+from .mesh import MeshBook,MeshError
+
+class ServiceWindow:
+    def __init__(self,db:sqlite3.Connection):
+        self.db=db
+        self.mesh=MeshBook(db)
+        db.executescript('''
+        CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY, minimum_ready INTEGER NOT NULL,
+          version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS service_members(service TEXT NOT NULL,pod_uid TEXT PRIMARY KEY,
+          workload TEXT NOT NULL,joined_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS rollout_waves(id TEXT PRIMARY KEY,service TEXT NOT NULL,
+          release_id TEXT NOT NULL,generation INTEGER NOT NULL,targets TEXT NOT NULL,
+          status TEXT NOT NULL,reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS capacity_decisions(id INTEGER PRIMARY KEY,service TEXT NOT NULL,
+          wave_id TEXT,ready_count INTEGER NOT NULL,minimum_ready INTEGER NOT NULL,
+          status TEXT NOT NULL,evidence TEXT NOT NULL);
+        ''')
+
+    def promise(self,service:str,minimum_ready:int,version:int):
+        if minimum_ready<1:raise MeshError('minimum service capacity must be positive')
+        existing=self.db.execute('SELECT * FROM services WHERE id=?',(service,)).fetchone()
+        if existing and version<=existing['version']:
+            if version==existing['version'] and minimum_ready==existing['minimum_ready']:return
+            raise MeshError('service promise version must advance')
+        with self.db:
+            self.db.execute('INSERT INTO services VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET minimum_ready=excluded.minimum_ready,version=excluded.version',
+                            (service,minimum_ready,version))
+
+    def join(self,service:str,pod_uid:str,workload:str,at_time:int):
+        if not self.db.execute('SELECT 1 FROM services WHERE id=?',(service,)).fetchone():
+            raise MeshError('service promise missing')
+        old=self.db.execute('SELECT * FROM service_members WHERE pod_uid=?',(pod_uid,)).fetchone()
+        if old:
+            if (old['service'],old['workload'])!=(service,workload):raise MeshError('Pod UID cannot change service owner')
+            return
+        with self.db:
+            self.db.execute('INSERT INTO service_members VALUES(?,?,?,?)',(service,pod_uid,workload,at_time))
+
+    def current(self,service:str):
+        promise=self.db.execute('SELECT * FROM services WHERE id=?',(service,)).fetchone()
+        if not promise:raise MeshError('service promise missing')
+        members=self.db.execute('SELECT * FROM service_members WHERE service=? ORDER BY pod_uid',(service,)).fetchall()
+        ready=[];unready={}
+        for member in members:
+            pod=member['pod_uid']
+            latest=self.db.execute('SELECT * FROM endpoint_decisions WHERE pod_uid=? ORDER BY sequence DESC LIMIT 1',(pod,)).fetchone()
+            receipt=self.db.execute('SELECT * FROM pod_proxy_receipts WHERE pod_uid=? ORDER BY generation DESC LIMIT 1',(pod,)).fetchone()
+            release=self.db.execute('SELECT status FROM proxy_releases WHERE release_id=? AND generation=?',
+                                    (receipt['release_id'],receipt['generation'])).fetchone() if receipt else None
+            template=self.db.execute('SELECT * FROM pod_templates WHERE workload=? ORDER BY version DESC LIMIT 1',(member['workload'],)).fetchone()
+            contract=self.db.execute('SELECT * FROM injection_contracts WHERE namespace=? ORDER BY version DESC LIMIT 1',(template['namespace'],)).fetchone() if template else None
+            release_caps=self.db.execute('SELECT protocols FROM proxy_releases WHERE release_id=? AND generation=?',
+                                         (receipt['release_id'],receipt['generation'])).fetchone() if receipt else None
+            current_contract=bool(template and contract and contract['enabled'] and template['status']=='accepted'
+                                  and template['security_context']==contract['security_context']
+                                  and release_caps and set(json.loads(contract['required_protocols']))<=set(json.loads(release_caps['protocols'])))
+            if latest and latest['status']=='published' and receipt and release and release['status']=='compatible' and latest['proxy_generation']==receipt['generation'] and current_contract:
+                ready.append(pod)
+            else:unready[pod]='current contract or release invalid' if not current_contract else latest['reason'] if latest else 'no endpoint evidence'
+        return {'service':service,'ready':ready,'unready':unready,'ready_count':len(ready),
+                'minimum_ready':promise['minimum_ready'],'continuous':len(ready)>=promise['minimum_ready']}
+
+    def propose(self,wave_id:str,service:str,release_id:str,generation:int,targets:list[str]):
+        old=self.db.execute('SELECT * FROM rollout_waves WHERE id=?',(wave_id,)).fetchone()
+        if old:
+            if (old['service'],old['release_id'],old['generation'],json.loads(old['targets']))!=(service,release_id,generation,targets):
+                raise MeshError('wave ID reused with different plan')
+            return {'status':old['status'],'reason':old['reason']}
+        current=self.current(service)
+        release=self.db.execute('SELECT * FROM proxy_releases WHERE release_id=? AND generation=?',(release_id,generation)).fetchone()
+        members={r['pod_uid'] for r in self.db.execute('SELECT pod_uid FROM service_members WHERE service=?',(service,))}
+        if not release or release['status']!='compatible':status,reason='blocked','proxy release not compatible'
+        elif not targets or len(targets)!=len(set(targets)) or not set(targets)<=members:
+            status,reason='blocked','wave targets not owned by service'
+        elif current['ready_count']-len(set(targets)&set(current['ready']))<current['minimum_ready']:
+            status,reason='blocked','rollout would break minimum service capacity'
+        else:status,reason='admitted','capacity remains above service promise'
+        with self.db:
+            self.db.execute('INSERT INTO rollout_waves VALUES(?,?,?,?,?,?,?)',
+                            (wave_id,service,release_id,generation,json.dumps(targets),status,reason))
+            self.db.execute('INSERT INTO capacity_decisions(service,wave_id,ready_count,minimum_ready,status,evidence) VALUES(?,?,?,?,?,?)',
+                            (service,wave_id,current['ready_count'],current['minimum_ready'],status,json.dumps(current,sort_keys=True)))
+        return {'status':status,'reason':reason,**current}
+
+    def audit(self,service:str):
+        current=self.current(service)
+        history=[dict(row) for row in self.db.execute('SELECT * FROM capacity_decisions WHERE service=? ORDER BY id',(service,))]
+        return {'current':current,'history':history}
