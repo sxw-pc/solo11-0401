@@ -103,6 +103,12 @@ class MeshBook:
 
     def release(self, release_id: str, generation: int, protocols: set[str],
                 previous_generation: int | None, namespace: str) -> str:
+        existing=self.db.execute('SELECT * FROM proxy_releases WHERE release_id=? AND generation=?',
+                                 (release_id,generation)).fetchone()
+        if existing:
+            if (set(json.loads(existing['protocols'])),existing['previous_generation'])!=(protocols,previous_generation):
+                raise MeshError('proxy generation reused with conflicting release')
+            return existing['status']
         contract = self.db.execute('''SELECT * FROM injection_contracts WHERE namespace=?
             ORDER BY version DESC LIMIT 1''', (namespace,)).fetchone()
         if not contract:
@@ -149,6 +155,12 @@ class MeshBook:
 
     def readiness(self, pod_uid: str, app_ready: bool, proxy_ready: bool,
                   draining: bool, at_time: int) -> EndpointDecision:
+        last=self.db.execute('SELECT * FROM readiness_evidence WHERE pod_uid=? ORDER BY sequence DESC LIMIT 1',(pod_uid,)).fetchone()
+        if last and at_time<=last['at_time']:
+            if (at_time, int(app_ready),int(proxy_ready),int(draining))==(last['at_time'],last['app_ready'],last['proxy_ready'],last['draining']):
+                old=self.db.execute('SELECT * FROM endpoint_decisions WHERE pod_uid=? AND sequence=?',(pod_uid,last['sequence'])).fetchone()
+                return EndpointDecision(old['workload'],pod_uid,old['status'],old['reason'],old['proxy_generation'])
+            raise MeshError('readiness evidence time regressed or conflicted')
         receipt = self.db.execute('''SELECT * FROM pod_proxy_receipts WHERE pod_uid=?
             ORDER BY generation DESC LIMIT 1''', (pod_uid,)).fetchone()
         if not receipt:

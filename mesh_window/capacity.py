@@ -18,6 +18,7 @@ class ServiceWindow:
         CREATE TABLE IF NOT EXISTS capacity_decisions(id INTEGER PRIMARY KEY,service TEXT NOT NULL,
           wave_id TEXT,ready_count INTEGER NOT NULL,minimum_ready INTEGER NOT NULL,
           status TEXT NOT NULL,evidence TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS event_log(id TEXT PRIMARY KEY,payload TEXT NOT NULL,result TEXT NOT NULL);
         ''')
 
     def promise(self,service:str,minimum_ready:int,version:int):

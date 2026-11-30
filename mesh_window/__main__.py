@@ -1,5 +1,5 @@
 """CLI for versioned proxy and service-capacity events."""
-import argparse,json,sqlite3
+import argparse,hashlib,json,sqlite3
 from .capacity import ServiceWindow
 
 def apply(book,event):
@@ -31,7 +31,15 @@ def run(db_path,scenario):
     book=ServiceWindow(db);trace=[]
     try:
         for event in scenario['events']:
-            result=apply(book,event)
+            key=event.get('event_id') or hashlib.sha256(json.dumps(event,sort_keys=True).encode()).hexdigest()
+            payload=json.dumps(event,sort_keys=True)
+            prior=db.execute('SELECT * FROM event_log WHERE id=?',(key,)).fetchone()
+            if prior:
+                if prior['payload']!=payload:raise ValueError('event ID reused with different payload')
+                result=json.loads(prior['result'])
+            else:
+                result=apply(book,event)
+                with db:db.execute('INSERT INTO event_log VALUES(?,?,?)',(key,payload,json.dumps(result,sort_keys=True)))
             trace.append({'kind':event['kind'],'result':result})
         return {'trace':trace,'outcome':trace[-1]['result'] if trace else {}}
     finally:db.close()

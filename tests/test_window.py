@@ -84,5 +84,18 @@ class WindowTests(unittest.TestCase):
         self.pod('p1')
         self.mesh.release('other',1,{'http','grpc'},None,'prod')
         with self.assertRaises(MeshError):self.mesh.receipt('p1','orders','other',1,True,True)
+    def test_replaying_fixture_keeps_one_readiness_decision(self):
+        scenario=json.loads((ROOT/'examples/handoff-normal.json').read_text(encoding='utf8'))
+        path=str(pathlib.Path(self.temp.name)/'replay.sqlite')
+        first=run(path,scenario);second=run(path,scenario)
+        self.assertEqual(first,second)
+        db=sqlite3.connect(path)
+        try:self.assertEqual(db.execute('SELECT COUNT(*) FROM readiness_evidence').fetchone()[0],1)
+        finally:db.close()
+    def test_conflicting_event_id_is_rejected(self):
+        path=str(pathlib.Path(self.temp.name)/'conflict.sqlite')
+        event={'event_id':'same','kind':'promise','data':{'service':'orders','minimum_ready':1,'version':1}}
+        run(path,{'events':[event]})
+        with self.assertRaises(ValueError):run(path,{'events':[{**event,'data':{'service':'orders','minimum_ready':2,'version':1}}]})
 
 if __name__=='__main__':unittest.main()
