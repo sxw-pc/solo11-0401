@@ -18,8 +18,34 @@ class ServiceWindow:
         CREATE TABLE IF NOT EXISTS capacity_decisions(id INTEGER PRIMARY KEY,service TEXT NOT NULL,
           wave_id TEXT,ready_count INTEGER NOT NULL,minimum_ready INTEGER NOT NULL,
           status TEXT NOT NULL,evidence TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS guarantee_requirements(
+          service TEXT PRIMARY KEY, contract_id TEXT NOT NULL,
+          contract_version INTEGER NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS event_log(id TEXT PRIMARY KEY,payload TEXT NOT NULL,result TEXT NOT NULL);
         ''')
+
+    def require_guarantee(self,service:str,contract_id:str,contract_version:int,version:int):
+        """Bind service admission to an execution-time resource guarantee.
+
+        Once required, a Pod counts toward current capacity only when its
+        current proxy generation holds an active guarantee for this contract
+        version. Services that never require one keep the legacy ready-only
+        entry path untouched.
+        """
+        if version < 1:raise MeshError('guarantee requirement version must be positive')
+        existing=self.db.execute('SELECT * FROM guarantee_requirements WHERE service=?',(service,)).fetchone()
+        if existing and version<=existing['version']:
+            if version==existing['version'] and existing['contract_id']==contract_id \
+                    and existing['contract_version']==contract_version:return
+            raise MeshError('guarantee requirement version must advance')
+        if not self.db.execute('SELECT 1 FROM resource_contracts WHERE contract_id=? AND version=?',
+                               (contract_id,contract_version)).fetchone():
+            raise MeshError('required resource contract is not registered')
+        with self.db:
+            self.db.execute('INSERT INTO guarantee_requirements VALUES(?,?,?,?) '
+                            'ON CONFLICT(service) DO UPDATE SET contract_id=excluded.contract_id,'
+                            'contract_version=excluded.contract_version,version=excluded.version',
+                            (service,contract_id,contract_version,version))
 
     def promise(self,service:str,minimum_ready:int,version:int):
         if minimum_ready<1:raise MeshError('minimum service capacity must be positive')
@@ -59,9 +85,26 @@ class ServiceWindow:
             current_contract=bool(template and contract and contract['enabled'] and template['status']=='accepted'
                                   and template['security_context']==contract['security_context']
                                   and release_caps and set(json.loads(contract['required_protocols']))<=set(json.loads(release_caps['protocols'])))
-            if latest and latest['status']=='published' and receipt and release and release['status']=='compatible' and latest['proxy_generation']==receipt['generation'] and current_contract:
+            requirement=self.db.execute('SELECT * FROM guarantee_requirements WHERE service=?',(service,)).fetchone()
+            guarantee_ok=True;guarantee_reason=None
+            if requirement and receipt:
+                guarantee=self.db.execute('''SELECT * FROM resource_guarantees
+                    WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?''',
+                    (pod,receipt['generation'],requirement['contract_id'],requirement['contract_version'])).fetchone()
+                if not guarantee:
+                    guarantee_ok=False
+                    guarantee_reason='no execution guarantee bound to Pod and current proxy generation'
+                elif not guarantee['active']:
+                    guarantee_ok=False
+                    guarantee_reason='execution guarantee inactive: '+guarantee['reason']
+            if latest and latest['status']=='published' and receipt and release and release['status']=='compatible' and latest['proxy_generation']==receipt['generation'] and current_contract and guarantee_ok:
                 ready.append(pod)
-            else:unready[pod]='current contract or release invalid' if not current_contract else latest['reason'] if latest else 'no endpoint evidence'
+            else:
+                if guarantee_reason:reason=guarantee_reason
+                elif not current_contract:reason='current contract or release invalid'
+                elif latest:reason=latest['reason']
+                else:reason='no endpoint evidence'
+                unready[pod]=reason
         return {'service':service,'ready':ready,'unready':unready,'ready_count':len(ready),
                 'minimum_ready':promise['minimum_ready'],'continuous':len(ready)>=promise['minimum_ready']}
 

@@ -4,9 +4,16 @@ import json
 import sqlite3
 from dataclasses import dataclass
 
+from .execution import (
+    ContractError,
+    ContractExecutor,
+    build_contract,
+)
+from .solver import solve
 
-class MeshError(ValueError):
-    pass
+
+class MeshError(ContractError):
+    """All mesh/contract validation failures share this exception type."""
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,43 @@ class MeshBook:
           workload TEXT NOT NULL, proxy_generation INTEGER NOT NULL,
           status TEXT NOT NULL, reason TEXT NOT NULL,
           PRIMARY KEY(pod_uid,sequence));
+        CREATE TABLE IF NOT EXISTS synthetic_cost_profiles (
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          request_id TEXT NOT NULL, stage_index INTEGER NOT NULL,
+          bound INTEGER NOT NULL,
+          PRIMARY KEY(pod_uid,generation,request_id,stage_index));
+        CREATE TABLE IF NOT EXISTS resource_contracts (
+          contract_id TEXT NOT NULL, version INTEGER NOT NULL,
+          horizon INTEGER NOT NULL, spec TEXT NOT NULL,
+          admitted INTEGER NOT NULL, reason TEXT NOT NULL,
+          PRIMARY KEY(contract_id,version));
+        CREATE TABLE IF NOT EXISTS resource_guarantees (
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          contract_id TEXT NOT NULL, contract_version INTEGER NOT NULL,
+          mode TEXT NOT NULL, active INTEGER NOT NULL, reason TEXT NOT NULL,
+          PRIMARY KEY(pod_uid,generation,contract_id,contract_version));
+        CREATE TABLE IF NOT EXISTS execution_runtimes (
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          contract_id TEXT NOT NULL, contract_version INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          PRIMARY KEY(pod_uid,generation,contract_id,contract_version));
+        CREATE TABLE IF NOT EXISTS execution_ticks (
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          contract_id TEXT NOT NULL, contract_version INTEGER NOT NULL,
+          slot INTEGER NOT NULL, runner TEXT, completed TEXT NOT NULL,
+          observed TEXT NOT NULL, belief TEXT NOT NULL,
+          PRIMARY KEY(pod_uid,generation,contract_id,contract_version,slot));
+        CREATE TABLE IF NOT EXISTS execution_receipts (
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          contract_id TEXT NOT NULL, contract_version INTEGER NOT NULL,
+          request_id TEXT NOT NULL, stage_index INTEGER NOT NULL,
+          completed_at_slot INTEGER NOT NULL,
+          PRIMARY KEY(pod_uid,generation,contract_id,contract_version,request_id,stage_index));
+        CREATE TABLE IF NOT EXISTS rejected_arrivals (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pod_uid TEXT NOT NULL, generation INTEGER NOT NULL,
+          contract_id TEXT NOT NULL, contract_version INTEGER NOT NULL,
+          slot INTEGER NOT NULL, request_id TEXT NOT NULL, reason TEXT NOT NULL);
         """)
 
     def contract(self, namespace: str, version: int, enabled: bool,
@@ -199,3 +243,215 @@ class MeshBook:
                             ('rolled-back', 'failed generation replaced by prior compatible release',
                              release_id, failed_generation))
         return release['previous_generation']
+
+    # ------------------------------------------------- execution-time guarantees
+    def _load_contract(self, contract_id: str, version: int):
+        row = self.db.execute('SELECT * FROM resource_contracts WHERE contract_id=? AND version=?',
+                              (contract_id, version)).fetchone()
+        if not row:
+            raise MeshError('resource contract is not registered')
+        spec = json.loads(row['spec'])
+        return build_contract(contract_id, version, row['horizon'],
+                              spec['requests'], spec.get('arrangements', ())), row
+
+    def register_cost_profile(self, pod_uid: str, generation: int, costs: dict):
+        """Register the synthetic cost profile of one installed proxy generation.
+
+        ``costs`` maps request id to a list of per-stage upper bounds. The
+        profile is frozen per (Pod, generation): re-registering identical
+        bounds is idempotent, conflicting bounds are rejected instead of
+        silently rewriting work already bound to the old profile.
+        """
+        for request_id, bounds in costs.items():
+            for stage_index, bound in enumerate(bounds):
+                if not isinstance(bound, int) or not 1 <= bound <= 3:
+                    raise MeshError('stage upper bound must be within 1..3 slots')
+                old = self.db.execute('''SELECT bound FROM synthetic_cost_profiles
+                    WHERE pod_uid=? AND generation=? AND request_id=? AND stage_index=?''',
+                                      (pod_uid, generation, request_id, stage_index)).fetchone()
+                if old and old['bound'] != bound:
+                    raise MeshError(
+                        f'cost profile for {request_id} stage {stage_index} frozen at '
+                        f'{old["bound"]} for generation {generation}')
+                with self.db:
+                    self.db.execute('''INSERT OR IGNORE INTO synthetic_cost_profiles
+                        VALUES(?,?,?,?,?)''',
+                                    (pod_uid, generation, request_id, stage_index, bound))
+
+    def register_resource_contract(self, contract_id: str, version: int, horizon: int,
+                                   requests: list, arrangements=()) -> dict:
+        """Admit a contract only when one online policy wins every arrangement."""
+        old = self.db.execute('SELECT * FROM resource_contracts WHERE contract_id=? AND version=?',
+                              (contract_id, version)).fetchone()
+        if old:
+            spec = json.loads(old['spec'])
+            if json.dumps(spec, sort_keys=True) != json.dumps(
+                    {'requests': requests, 'arrangements': list(arrangements)}, sort_keys=True) \
+                    or old['horizon'] != horizon:
+                raise MeshError('resource contract changed at same version')
+            return {'contract_id': contract_id, 'version': version,
+                    'admitted': bool(old['admitted']), 'reason': old['reason']}
+        contract = build_contract(contract_id, version, horizon, requests, list(arrangements))
+        policy = solve(contract)
+        with self.db:
+            self.db.execute('INSERT INTO resource_contracts VALUES(?,?,?,?,?,?)',
+                            (contract_id, version, horizon,
+                             json.dumps({'requests': requests,
+                                         'arrangements': list(arrangements)}, sort_keys=True),
+                             int(policy.admitted), policy.reason))
+        return {'contract_id': contract_id, 'version': version,
+                'admitted': policy.admitted, 'reason': policy.reason}
+
+    def bind_resource_guarantee(self, pod_uid: str, generation: int,
+                                contract_id: str, contract_version: int,
+                                mode: str = 'isolated') -> dict:
+        """Tie an execution guarantee to Pod UID + proxy generation + contract.
+
+        Proxy-owned stage bounds must come from the synthetic cost profile
+        registered for this generation -- never inferred from current
+        readiness. A guarantee that cannot be honored is stored inactive, and
+        this Pod stops carrying capacity for new requests.
+        """
+        if mode not in ('isolated', 'borrowable'):
+            raise MeshError('guarantee mode must be isolated or borrowable')
+        contract, row = self._load_contract(contract_id, contract_version)
+        active, reason = False, ''
+        if not row['admitted']:
+            reason = 'contract has no winnable online policy across its release arrangements'
+        else:
+            mismatch = []
+            for stage in contract.stage_order:
+                if stage.owner != 'proxy':
+                    continue
+                profile = self.db.execute('''SELECT bound FROM synthetic_cost_profiles
+                    WHERE pod_uid=? AND generation=? AND request_id=? AND stage_index=?''',
+                                          (pod_uid, generation, stage.request_id,
+                                           stage.index)).fetchone()
+                if not profile:
+                    mismatch.append(f'{stage.request_id}:{stage.index} lacks registered cost profile')
+                elif profile['bound'] != stage.bound:
+                    mismatch.append(
+                        f'{stage.request_id}:{stage.index} bound {stage.bound} '
+                        f'!= registered {profile["bound"]}')
+            if mismatch:
+                reason = 'registered synthetic cost profile cannot satisfy contract: ' + '; '.join(mismatch)
+            else:
+                active, reason = True, 'execution guarantee active for this Pod and proxy generation'
+        old = self.db.execute('SELECT * FROM resource_guarantees WHERE pod_uid=? AND generation=? '
+                              'AND contract_id=? AND contract_version=?',
+                              (pod_uid, generation, contract_id, contract_version)).fetchone()
+        if old:
+            if old['mode'] != mode:
+                raise MeshError('guarantee mode cannot change for the same binding')
+            if bool(old['active']) != active:
+                with self.db:
+                    self.db.execute('''UPDATE resource_guarantees SET active=?,reason=?
+                        WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?''',
+                                    (int(active), reason, pod_uid, generation,
+                                     contract_id, contract_version))
+        else:
+            with self.db:
+                self.db.execute('INSERT INTO resource_guarantees VALUES(?,?,?,?,?,?,?)',
+                                (pod_uid, generation, contract_id, contract_version,
+                                 mode, int(active), reason))
+        return {'pod_uid': pod_uid, 'generation': generation,
+                'contract_id': contract_id, 'contract_version': contract_version,
+                'mode': mode, 'active': active, 'reason': reason}
+
+    def active_guarantee(self, pod_uid: str, generation: int):
+        return self.db.execute('''SELECT * FROM resource_guarantees
+            WHERE pod_uid=? AND generation=? AND active=1''',
+                               (pod_uid, generation)).fetchone()
+
+    def _runtime_key(self, pod_uid, generation, contract_id, contract_version):
+        return pod_uid, generation, contract_id, contract_version
+
+    def _load_executor(self, pod_uid: str, generation: int,
+                       contract_id: str, contract_version: int):
+        contract, _ = self._load_contract(contract_id, contract_version)
+        policy = solve(contract)
+        row = self.db.execute('SELECT state FROM execution_runtimes WHERE pod_uid=? AND generation=? '
+                              'AND contract_id=? AND contract_version=?',
+                              self._runtime_key(pod_uid, generation,
+                                                contract_id, contract_version)).fetchone()
+        if row:
+            return contract, ContractExecutor.restore(contract, json.loads(row['state']), policy)
+        guarantee = self.db.execute('''SELECT * FROM resource_guarantees
+            WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?''',
+                                    self._runtime_key(pod_uid, generation,
+                                                      contract_id, contract_version)).fetchone()
+        if not guarantee:
+            raise MeshError('no resource guarantee binding for this Pod/generation/contract')
+        if not guarantee['active']:
+            raise MeshError('resource guarantee is inactive; new requests have no execution promise')
+        return contract, ContractExecutor(contract, policy, guarantee['mode'])
+
+    def _persist_executor(self, executor, pod_uid, generation, contract_id, contract_version, record):
+        key = self._runtime_key(pod_uid, generation, contract_id, contract_version)
+        with self.db:
+            self.db.execute('''INSERT INTO execution_runtimes VALUES(?,?,?,?,?)
+                ON CONFLICT(pod_uid,generation,contract_id,contract_version)
+                DO UPDATE SET state=excluded.state''',
+                            (*key, json.dumps(executor.snapshot(), sort_keys=True)))
+            self.db.execute('INSERT OR IGNORE INTO execution_ticks VALUES(?,?,?,?,?,?,?,?,?)',
+                            (*key, record.slot, record.runner,
+                             json.dumps(list(record.completed), sort_keys=True),
+                             json.dumps(sorted(record.observed)),
+                             json.dumps(list(record.belief))))
+            for request_id, stage_index in record.completed:
+                self.db.execute('INSERT OR IGNORE INTO execution_receipts VALUES(?,?,?,?,?,?,?)',
+                                (*key, request_id, stage_index,
+                                 executor.receipts[(request_id, stage_index)]))
+            for slot, request_id, reason in executor.tick_rejected:
+                self.db.execute('INSERT INTO rejected_arrivals'
+                                '(pod_uid,generation,contract_id,contract_version,slot,request_id,reason)'
+                                ' VALUES(?,?,?,?,?,?,?)', (*key, slot, request_id, reason))
+        executor.tick_rejected = []
+
+    def execution_tick(self, pod_uid: str, generation: int,
+                       contract_id: str, contract_version: int,
+                       arrivals=(), external_job=None) -> dict:
+        """Run one real slot and persist the actual runner plus receipts."""
+        contract, executor = self._load_executor(pod_uid, generation,
+                                                 contract_id, contract_version)
+        record = executor.tick(tuple(arrivals), external_job)
+        self._persist_executor(executor, pod_uid, generation,
+                               contract_id, contract_version, record)
+        return {'slot': record.slot, 'runner': record.runner,
+                'completed': [list(x) for x in record.completed],
+                'observed': sorted(record.observed), 'belief': list(record.belief)}
+
+    def completion_receipt(self, pod_uid: str, generation: int,
+                           contract_id: str, contract_version: int,
+                           request_id: str, stage_index: int) -> dict:
+        """Read a persisted receipt. Retries return the same real completion."""
+        row = self.db.execute('''SELECT * FROM execution_receipts
+            WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?
+            AND request_id=? AND stage_index=?''',
+                              (pod_uid, generation, contract_id, contract_version,
+                               request_id, stage_index)).fetchone()
+        if not row:
+            raise MeshError(f'no completion receipt for {request_id} stage {stage_index}')
+        return {'pod_uid': pod_uid, 'generation': generation,
+                'contract_id': contract_id, 'contract_version': contract_version,
+                'request_id': request_id, 'stage': stage_index,
+                'completed_at_slot': row['completed_at_slot'], 'replayed': True}
+
+    def execution_trace(self, pod_uid: str, generation: int,
+                        contract_id: str, contract_version: int) -> list:
+        rows = self.db.execute('''SELECT * FROM execution_ticks
+            WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?
+            ORDER BY slot''',
+                               (pod_uid, generation, contract_id, contract_version)).fetchall()
+        return [{'slot': r['slot'], 'runner': r['runner'],
+                 'completed': json.loads(r['completed']),
+                 'observed': json.loads(r['observed']),
+                 'belief': json.loads(r['belief'])} for r in rows]
+
+    def rejected_arrivals(self, pod_uid: str, generation: int,
+                          contract_id: str, contract_version: int) -> list:
+        rows = self.db.execute('''SELECT slot,request_id,reason FROM rejected_arrivals
+            WHERE pod_uid=? AND generation=? AND contract_id=? AND contract_version=?
+            ORDER BY id''',
+                               (pod_uid, generation, contract_id, contract_version)).fetchall()
+        return [dict(r) for r in rows]

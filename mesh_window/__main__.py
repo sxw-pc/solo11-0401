@@ -22,9 +22,23 @@ def apply(book,event):
         book.promise(p['service'],p['minimum_ready'],p['version']);return {'status':'recorded'}
     if kind=='join':
         book.join(p['service'],p['pod_uid'],p['workload'],p['at_time']);return {'status':'recorded'}
+    if kind=='require_guarantee':
+        book.require_guarantee(p['service'],p['contract_id'],p['contract_version'],p['version'])
+        return {'status':'recorded'}
     if kind=='wave':return book.propose(p['id'],p['service'],p['release_id'],p['generation'],p['targets'])
     if kind=='cancel_wave':return book.cancel(p['id'])
     if kind=='audit':return book.audit(p['service'])
+    if kind=='cost_profile':
+        book.mesh.register_cost_profile(p['pod_uid'],p['generation'],p['costs']);return {'status':'recorded'}
+    if kind=='resource_contract':
+        return book.mesh.register_resource_contract(p['contract_id'],p['version'],p['horizon'],
+            p['requests'],p.get('arrangements',()))
+    if kind=='guarantee':
+        return book.mesh.bind_resource_guarantee(p['pod_uid'],p['generation'],
+            p['contract_id'],p['contract_version'],p.get('mode','isolated'))
+    if kind=='execution_tick':
+        return book.mesh.execution_tick(p['pod_uid'],p['generation'],
+            p['contract_id'],p['contract_version'],tuple(p.get('arrivals',())),p.get('external_job'))
     raise ValueError('unsupported event kind: '+kind)
 
 def run(db_path,scenario):
