@@ -18,6 +18,13 @@ class EndpointDecision:
     proxy_generation: int
 
 
+def _add_column(db: sqlite3.Connection, table: str, column: str, declaration: str):
+    """Add a column to a pre-existing offline database without losing evidence."""
+    names = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+    if column not in names:
+        db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
+
+
 class MeshBook:
     def __init__(self, db: sqlite3.Connection):
         self.db = db
@@ -52,7 +59,42 @@ class MeshBook:
           workload TEXT NOT NULL, proxy_generation INTEGER NOT NULL,
           status TEXT NOT NULL, reason TEXT NOT NULL,
           PRIMARY KEY(pod_uid,sequence));
+        CREATE TABLE IF NOT EXISTS host_commands (
+          install_id TEXT PRIMARY KEY, pod_uid TEXT NOT NULL,
+          workload TEXT NOT NULL, release_id TEXT NOT NULL,
+          generation INTEGER NOT NULL, status TEXT NOT NULL,
+          bindings TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS host_proxy_instances (
+          pod_uid TEXT PRIMARY KEY, workload TEXT NOT NULL,
+          release_id TEXT NOT NULL, generation INTEGER NOT NULL,
+          protocols TEXT NOT NULL, slots INTEGER NOT NULL,
+          accepted INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS host_bindings (
+          pod_uid TEXT NOT NULL, service TEXT NOT NULL, slot INTEGER NOT NULL,
+          request_category TEXT NOT NULL, category TEXT NOT NULL,
+          release_id TEXT NOT NULL, generation INTEGER NOT NULL,
+          install_id TEXT NOT NULL,
+          PRIMARY KEY(pod_uid,service,slot));
         """)
+        _add_column(self.db, 'pod_proxy_receipts', 'slots', 'INTEGER NOT NULL DEFAULT 1')
+        _add_column(self.db, 'host_commands', 'bindings', "TEXT NOT NULL DEFAULT '[]'")
+        self._rebuild_legacy_host()
+
+    def _rebuild_legacy_host(self):
+        host_columns = {row[1] for row in self.db.execute('PRAGMA table_info(host_bindings)')}
+        if host_columns and 'slot' in host_columns:
+            return
+        # The simulated host is disposable state; recreate it in the
+        # slot-indexed shape rather than guessing old slot numbers.
+        self.db.executescript('''
+        DROP TABLE IF EXISTS host_bindings;
+        CREATE TABLE host_bindings (
+          pod_uid TEXT NOT NULL, service TEXT NOT NULL, slot INTEGER NOT NULL,
+          request_category TEXT NOT NULL, category TEXT NOT NULL,
+          release_id TEXT NOT NULL, generation INTEGER NOT NULL,
+          install_id TEXT NOT NULL,
+          PRIMARY KEY(pod_uid,service,slot));
+        ''')
 
     def contract(self, namespace: str, version: int, enabled: bool,
                  protocols: set[str], security_context: str):
@@ -136,7 +178,9 @@ class MeshBook:
         return status
 
     def receipt(self, pod_uid: str, workload: str, release_id: str, generation: int,
-                installed: bool, handshaken: bool):
+                installed: bool, handshaken: bool, slots: int = 1):
+        if slots < 1:
+            raise MeshError('proxy instance slot capacity must be positive')
         release = self.db.execute('SELECT * FROM proxy_releases WHERE release_id=? AND generation=?',
                                   (release_id, generation)).fetchone()
         template = self.db.execute('''SELECT * FROM pod_templates WHERE workload=?
@@ -148,10 +192,11 @@ class MeshBook:
         if old and (old['workload'] != workload or old['release_id'] != release_id):
             raise MeshError('Pod UID reused for another proxy receipt')
         with self.db:
-            self.db.execute('''INSERT INTO pod_proxy_receipts VALUES (?,?,?,?,?,?)
-                ON CONFLICT(pod_uid,generation) DO UPDATE SET
-                installed=excluded.installed,handshaken=excluded.handshaken''',
-                (pod_uid, generation, workload, release_id, int(installed), int(handshaken)))
+            self.db.execute('''INSERT INTO pod_proxy_receipts
+                (pod_uid,generation,workload,release_id,installed,handshaken,slots)
+                VALUES (?,?,?,?,?,?,?) ON CONFLICT(pod_uid,generation) DO UPDATE SET
+                installed=excluded.installed,handshaken=excluded.handshaken,slots=excluded.slots''',
+                (pod_uid, generation, workload, release_id, int(installed), int(handshaken), slots))
 
     def readiness(self, pod_uid: str, app_ready: bool, proxy_ready: bool,
                   draining: bool, at_time: int) -> EndpointDecision:
@@ -199,3 +244,207 @@ class MeshBook:
                             ('rolled-back', 'failed generation replaced by prior compatible release',
                              release_id, failed_generation))
         return release['previous_generation']
+
+    # ----- simulated host data plane -------------------------------------
+    def _host_install(self, _install_id, pod_uid, workload, release_id, generation,
+                      slots, protocols, accepted):
+        """Record an installable proxy instance as the host sees it.
+
+        The identity label is accepted for parity with ``host_apply`` but the
+        instance row is keyed by the Pod UID and its generation.
+        """
+        old = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                              (pod_uid,)).fetchone()
+        if old and old['generation'] > generation:
+            raise MeshError('late proxy install cannot overwrite a newer hosted instance')
+        with self.db:
+            self.db.execute('''INSERT INTO host_proxy_instances VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(pod_uid) DO UPDATE SET
+                workload=excluded.workload,release_id=excluded.release_id,
+                generation=excluded.generation,protocols=excluded.protocols,
+                slots=excluded.slots,accepted=excluded.accepted''',
+                            (pod_uid, workload, release_id, generation,
+                             json.dumps(sorted(protocols)), slots, int(accepted)))
+
+    def host_apply(self, install_id: str, pod_uid: str, workload: str,
+                   release_id: str, generation: int, bindings: list[dict]):
+        """Apply one control-plane install to the simulated host.
+
+        The host verifies the Pod UID, the proxy generation, and the install
+        identity.  A binding becomes real only here; an unapplied plan is not
+        traffic.  Replaying an identical install is idempotent, changing the
+        content of an already seen install is rejected, and a late install for
+        an older proxy generation cannot overwrite a newer hosted instance.
+        The slot count belongs to the installed proxy: aliasing a Pod into
+        several services never creates more slots on the host.
+        """
+        wanted = []
+        keys = set()
+        for binding in bindings:
+            key = (binding['pod_uid'], binding['service'], int(binding.get('slot', 1)))
+            if key in keys:
+                raise MeshError('duplicate binding in one install')
+            keys.add(key)
+            if binding['pod_uid'] != pod_uid:
+                raise MeshError('install cannot bind another Pod UID')
+            wanted.append({'pod_uid': binding['pod_uid'], 'workload': workload,
+                           'service': binding['service'], 'slot': key[2],
+                           'request_category': binding['request_category'],
+                           'category': binding['category']})
+        wanted.sort(key=lambda item: (item['service'], item['slot']))
+        identity = (pod_uid, workload, release_id, generation)
+        cmd = self.db.execute('SELECT * FROM host_commands WHERE install_id=?',
+                              (install_id,)).fetchone()
+        if cmd:
+            stored = json.loads(cmd['bindings'])
+            if (cmd['pod_uid'], cmd['workload'], cmd['release_id'], cmd['generation']) != identity \
+                    or stored != wanted:
+                raise MeshError('install identity reused with different content')
+            return {'install_id': install_id, 'status': 'already-applied', 'applied': True,
+                    'pod_uid': pod_uid, 'bindings': wanted}
+        instance = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                                   (pod_uid,)).fetchone()
+        eligible = instance is not None and instance['generation'] == generation \
+            and instance['release_id'] == release_id and instance['accepted']
+        receipt = self.db.execute('SELECT * FROM pod_proxy_receipts WHERE pod_uid=? AND generation=?',
+                                  (pod_uid, generation)).fetchone()
+        if (not eligible and not receipt) or (receipt and not receipt['installed']):
+            raise MeshError('host cannot apply a proxy instance the Pod has not handshaken')
+        if instance is None:
+            release = self.db.execute('SELECT * FROM proxy_releases WHERE release_id=? AND generation=?',
+                                      (release_id, generation)).fetchone()
+            if not release or release['status'] != 'compatible':
+                raise MeshError('host cannot host an incompatible proxy generation')
+            protocols = set(json.loads(release['protocols']))
+            slots = receipt['slots'] if receipt else len(bindings)
+            self._host_install(install_id, pod_uid, workload, release_id, generation,
+                               slots, protocols, True)
+            instance = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                                       (pod_uid,)).fetchone()
+        if instance['generation'] > generation:
+            raise MeshError('late proxy install cannot overwrite a newer hosted instance')
+        protocols = set(json.loads(instance['protocols']))
+        occupied = set()
+        for binding in wanted:
+            if binding['category'] not in protocols:
+                raise MeshError('hosted proxy does not serve binding category')
+            if not 1 <= binding['slot'] <= instance['slots']:
+                raise MeshError('host binding slot is outside the proxy instance capacity')
+            if binding['slot'] in occupied:
+                raise MeshError('two services cannot share one indivisible slot')
+            occupied.add(binding['slot'])
+        others = {row['slot'] for row in self.db.execute(
+            'SELECT slot FROM host_bindings WHERE pod_uid=? AND install_id<>?',
+            (pod_uid, install_id))}
+        if occupied & others:
+            raise MeshError('another service already holds that host slot')
+        with self.db:
+            self.db.execute('INSERT INTO host_commands VALUES (?,?,?,?,?,?,?)',
+                            (install_id, pod_uid, workload, release_id, generation, 'applied',
+                             json.dumps(wanted, sort_keys=True)))
+            for binding in wanted:
+                self.db.execute("""INSERT INTO host_bindings
+                    (pod_uid,service,slot,request_category,category,release_id,generation,install_id)
+                    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(pod_uid,service,slot) DO UPDATE SET
+                    request_category=excluded.request_category,category=excluded.category,
+                    release_id=excluded.release_id,generation=excluded.generation,
+                    install_id=excluded.install_id""",
+                    (binding['pod_uid'], binding['service'], binding['slot'],
+                     binding['request_category'], binding['category'],
+                     release_id, generation, install_id))
+        return {'install_id': install_id, 'status': 'applied', 'applied': True,
+                'pod_uid': pod_uid, 'bindings': wanted}
+
+    def host_release(self, install_id: str, pod_uid: str, generation: int,
+                     service: str, category: str, slot: int):
+        """Remove one actually applied binding.  The host validates identity."""
+        binding = self.db.execute("""SELECT * FROM host_bindings
+            WHERE pod_uid=? AND service=? AND slot=?""", (pod_uid, service, slot)).fetchone()
+        if not binding:
+            raise MeshError('binding is not present on the host')
+        if (binding['generation'], binding['category'], binding['install_id']) != (
+                generation, category, install_id):
+            raise MeshError('release does not match the hosted binding identity')
+        with self.db:
+            self.db.execute('DELETE FROM host_bindings WHERE pod_uid=? AND service=? AND slot=?',
+                            (pod_uid, service, slot))
+        return {'status': 'released', 'pod_uid': pod_uid, 'service': service, 'slot': slot}
+
+    def host_adopt(self, install_id: str):
+        """Recreate the host command record for an install applied earlier.
+
+        Used when a control-plane receipt was lost: the host is the source of
+        truth for existing bindings, so the command identity is rebuilt from
+        the bindings it already carries instead of inventing new traffic.
+        """
+        cmd = self.db.execute('SELECT * FROM host_commands WHERE install_id=?',
+                              (install_id,)).fetchone()
+        if cmd:
+            return {'install_id': install_id, 'status': 'present'}
+        rows = self.db.execute('SELECT * FROM host_bindings WHERE install_id=?', (install_id,)).fetchall()
+        if not rows:
+            raise MeshError('no hosted binding carries this install identity')
+        pods = {row['pod_uid'] for row in rows}
+        identities = {(row['release_id'], row['generation']) for row in rows}
+        if len(pods) != 1 or len(identities) != 1:
+            raise MeshError('install identity spans several Pods or generations')
+        pod = rows[0]['pod_uid']
+        instance = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                                   (pod,)).fetchone()
+        if not instance:
+            raise MeshError('hosted binding has no installed proxy instance')
+        desired = [{'pod_uid': row['pod_uid'], 'workload': instance['workload'],
+                    'service': row['service'], 'slot': row['slot'],
+                    'request_category': row['request_category'], 'category': row['category']}
+                   for row in rows]
+        desired.sort(key=lambda item: (item['service'], item['slot']))
+        with self.db:
+            self.db.execute('INSERT INTO host_commands VALUES (?,?,?,?,?,?,?)',
+                            (install_id, pod, instance['workload'], instance['release_id'],
+                             instance['generation'], 'applied',
+                             json.dumps(desired, sort_keys=True)))
+        return {'install_id': install_id, 'status': 'adopted', 'pod_uid': pod}
+
+    def host_set_accepted(self, pod_uid: str, accepted: bool):
+        """Mark whether the hosted proxy instance may still take new traffic."""
+        instance = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                                   (pod_uid,)).fetchone()
+        if not instance:
+            raise MeshError('Pod has no hosted proxy instance')
+        with self.db:
+            self.db.execute('UPDATE host_proxy_instances SET accepted=? WHERE pod_uid=?',
+                            (int(accepted), pod_uid))
+        return {'pod_uid': pod_uid, 'accepted': bool(accepted)}
+
+    def host_instances(self, pod_uid: str | None = None):
+        if pod_uid is None:
+            rows = self.db.execute('SELECT * FROM host_proxy_instances ORDER BY pod_uid').fetchall()
+        else:
+            rows = self.db.execute('SELECT * FROM host_proxy_instances WHERE pod_uid=?',
+                                   (pod_uid,)).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['protocols'] = json.loads(item['protocols'])
+            item['accepted'] = bool(item['accepted'])
+            result.append(item)
+        return result
+
+    def host_command(self, install_id: str):
+        row = self.db.execute('SELECT * FROM host_commands WHERE install_id=?',
+                              (install_id,)).fetchone()
+        return dict(row) if row else None
+
+    def host_bindings(self, pod_uid: str | None = None):
+        if pod_uid is None:
+            rows = self.db.execute('SELECT * FROM host_bindings ORDER BY pod_uid,service,slot').fetchall()
+        else:
+            rows = self.db.execute('SELECT * FROM host_bindings WHERE pod_uid=? ORDER BY service,slot',
+                                   (pod_uid,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def host_query(self, pod_uid: str | None = None, service: str | None = None):
+        rows = self.host_bindings(pod_uid)
+        if service is not None:
+            rows = [row for row in rows if row['service'] == service]
+        return {'bindings': rows, 'count': len(rows)}

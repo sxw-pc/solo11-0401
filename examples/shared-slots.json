@@ -1,0 +1,17 @@
+{"events":[
+ {"kind":"contract","data":{"namespace":"prod","version":1,"enabled":true,"required_protocols":["http"],"security_context":"restricted"}},
+ {"kind":"template","data":{"workload":"orders","version":1,"namespace":"prod","manual_proxy":false,"auto_inject":true,"security_context":"restricted"}},
+ {"kind":"release","data":{"release_id":"proxy","generation":1,"protocols":["http","x","y"],"namespace":"prod"}},
+ {"kind":"receipt","data":{"pod_uid":"pod-a","workload":"orders","release_id":"proxy","generation":1,"installed":true,"handshaken":true,"slots":1}},
+ {"kind":"receipt","data":{"pod_uid":"pod-b","workload":"orders","release_id":"proxy","generation":1,"installed":true,"handshaken":true,"slots":1}},
+ {"kind":"receipt","data":{"pod_uid":"pod-c","workload":"orders","release_id":"proxy","generation":1,"installed":true,"handshaken":true,"slots":1}},
+ {"kind":"service_contract","data":{"service":"svc-s","version":1,"needs":{"x":1}}},
+ {"kind":"service_contract","data":{"service":"svc-t","version":1,"needs":{"y":1}}},
+ {"kind":"join","data":{"service":"svc-s","pod_uid":"pod-b","workload":"orders","at_time":10,"slots":1}},
+ {"kind":"join","data":{"service":"svc-t","pod_uid":"pod-c","workload":"orders","at_time":11,"slots":1}},
+ {"kind":"host_apply","data":{"install_id":"seed-a","pod_uid":"pod-a","workload":"orders","release_id":"proxy","generation":1,"bindings":[]}},
+ {"kind":"host_apply","data":{"install_id":"seed-s","pod_uid":"pod-b","workload":"orders","release_id":"proxy","generation":1,"bindings":[{"pod_uid":"pod-b","workload":"orders","service":"svc-s","slot":1,"request_category":"x","category":"x"}]}},
+ {"kind":"host_apply","data":{"install_id":"seed-t","pod_uid":"pod-c","workload":"orders","release_id":"proxy","generation":1,"bindings":[{"pod_uid":"pod-c","workload":"orders","service":"svc-t","slot":1,"request_category":"y","category":"y"}]}},
+ {"kind":"shared_wave","data":{"id":"joint-bc","release_id":"proxy","generation":1,"waves":[{"id":"wave-s","service":"svc-s","targets":["pod-b"]},{"id":"wave-t","service":"svc-t","targets":["pod-c"]}]}},
+ {"kind":"host_query","data":{}}
+]}
